@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <style>
+    :root { --bg:#f5f6f8; --card:#fff; --text:#1d2330; --muted:#6b7280; --primary:#2563eb; --ok:#16a34a; --err:#dc2626; --line:#e5e7eb; }
+    * { box-sizing: border-box; }
+    body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--text);
+           font:15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; padding:16px; }
+    .card { width:100%; max-width:420px; background:var(--card); border:1px solid var(--line); border-radius:14px; padding:28px; }
+    h1 { font-size:20px; margin:0 0 4px; }
+    p.sub { margin:0 0 20px; color:var(--muted); }
+    label { display:block; font-size:13px; font-weight:600; margin-bottom:6px; }
+    input { width:100%; padding:11px 12px; border:1px solid var(--line); border-radius:9px; font-size:15px; }
+    input:focus { outline:2px solid var(--primary); outline-offset:-1px; }
+    button { width:100%; margin-top:14px; padding:11px; border:0; border-radius:9px; background:var(--primary); color:#fff;
+             font-size:15px; font-weight:600; cursor:pointer; }
+    button.ghost { background:transparent; color:var(--muted); font-weight:500; margin-top:8px; }
+    button:disabled { opacity:.55; cursor:default; }
+    .msg { margin-top:12px; font-size:14px; min-height:20px; }
+    .msg.err { color:var(--err); } .msg.ok { color:var(--ok); }
+    .user { display:flex; justify-content:space-between; align-items:center; font-size:13px; color:var(--muted); margin-bottom:18px; }
+    .user a { color:var(--muted); cursor:pointer; text-decoration:underline; }
+    .stat { display:flex; gap:10px; margin-bottom:16px; }
+    .stat div { flex:1; background:var(--bg); border-radius:10px; padding:10px 12px; }
+    .stat b { display:block; font-size:22px; }
+    .stat span { font-size:12px; color:var(--muted); }
+    .mail { display:flex; align-items:center; gap:8px; border:1px solid var(--line); border-radius:9px; padding:10px 12px; margin-top:8px; }
+    .mail code { flex:1; font-size:14px; word-break:break-all; }
+    .mail button { width:auto; margin:0; padding:6px 10px; font-size:13px; }
+    .hidden { display:none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Email Pool</h1>
+    <p class="sub">Đăng nhập để nhận email từ kho.</p>
+
+    <!-- Bước 1: nhập email -->
+    <section id="stepEmail">
+      <label for="email">Email của bạn</label>
+      <input id="email" type="email" placeholder="ban@gmail.com" autocomplete="email">
+      <button id="btnSend">Gửi mã đăng nhập</button>
+    </section>
+
+    <!-- Bước 2: nhập mã -->
+    <section id="stepCode" class="hidden">
+      <label for="code">Mã 6 số đã gửi tới <span id="sentTo"></span></label>
+      <input id="code" inputmode="numeric" maxlength="6" placeholder="123456" autocomplete="one-time-code">
+      <button id="btnVerify">Đăng nhập</button>
+      <button id="btnBack" class="ghost">Đổi email</button>
+    </section>
+
+    <!-- Bước 3: dashboard -->
+    <section id="stepHome" class="hidden">
+      <div class="user"><span id="who"></span><a id="btnLogout">Đăng xuất</a></div>
+      <div class="stat">
+        <div><b id="nMine">0</b><span>Email bạn đã nhận</span></div>
+        <div><b id="nAvail">0</b><span>Email còn trong kho</span></div>
+      </div>
+      <div id="mineList"></div>
+      <button id="btnClaim">Lấy email</button>
+    </section>
+
+    <div id="msg" class="msg"></div>
+  </div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  let token = null, pendingEmail = '';
+
+  const store = {
+    get() { try { return sessionStorage.getItem('ep_token'); } catch (e) { return null; } },
+    set(v) { try { v ? sessionStorage.setItem('ep_token', v) : sessionStorage.removeItem('ep_token'); } catch (e) {} }
+  };
+
+  function show(step) {
+    ['stepEmail', 'stepCode', 'stepHome'].forEach(s => $(s).classList.toggle('hidden', s !== step));
+  }
+  function say(text, type) { $('msg').textContent = text || ''; $('msg').className = 'msg ' + (type || ''); }
+
+  // Gọi hàm server, trả về Promise
+  function call(fn, ...args) {
+    return new Promise((resolve, reject) => {
+      google.script.run.withSuccessHandler(resolve).withFailureHandler(reject)[fn](...args);
+    });
+  }
+  async function run(btn, task) {
+    btn.disabled = true; say('Đang xử lý...');
+    try { await task(); }
+    catch (err) {
+      const m = (err && err.message) || String(err);
+      if (m.includes('SESSION_EXPIRED')) { logoutLocal(); say('Phiên đăng nhập đã hết hạn, hãy đăng nhập lại.', 'err'); }
+      else say(m.replace(/^Error:\s*/, ''), 'err');
+    }
+    finally { btn.disabled = false; }
+  }
+
+  function render(s) {
+    $('who').textContent = s.user;
+    $('nMine').textContent = s.mine.length + '/' + s.max;
+    $('nAvail').textContent = s.available;
+    $('mineList').innerHTML = '';
+    s.mine.forEach(m => {
+      const row = document.createElement('div'); row.className = 'mail';
+      const code = document.createElement('code'); code.textContent = m;
+      const copy = document.createElement('button'); copy.textContent = 'Copy';
+      copy.onclick = () => copyText(m);
+      row.append(code, copy); $('mineList').append(row);
+    });
+    $('btnClaim').classList.toggle('hidden', !s.canClaim);
+    show('stepHome');
+  }
+
+  // iframe của Apps Script đôi khi chặn Clipboard API -> fallback execCommand
+  function copyText(text) {
+    const done = () => say('Đã copy ' + text, 'ok');
+    const fallback = () => {
+      const ta = document.createElement('textarea'); ta.value = text; document.body.append(ta);
+      ta.select(); try { document.execCommand('copy'); done(); } catch (e) { say('Không copy được, hãy bôi đen để copy.', 'err'); }
+      ta.remove();
+    };
+    if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
+  }
+
+  function logoutLocal() { token = null; store.set(null); show('stepEmail'); }
+
+  $('btnSend').onclick = () => run($('btnSend'), async () => {
+    pendingEmail = $('email').value.trim();
+    await call('requestCode', pendingEmail);
+    $('sentTo').textContent = pendingEmail; $('code').value = '';
+    show('stepCode'); say('Đã gửi mã, kiểm tra hộp thư (cả mục Spam).', 'ok'); $('code').focus();
+  });
+
+  $('btnVerify').onclick = () => run($('btnVerify'), async () => {
+    const res = await call('verifyCode', pendingEmail, $('code').value);
+    token = res.token; store.set(token);
+    render(await call('getStatus', token)); say('');
+  });
+
+  $('btnBack').onclick = () => { show('stepEmail'); say(''); };
+
+  $('btnClaim').onclick = () => run($('btnClaim'), async () => {
+    render(await call('claimEmail', token)); say('Đã nhận email thành công.', 'ok');
+  });
+
+  $('btnLogout').onclick = () => { call('logout', token); logoutLocal(); say('Đã đăng xuất.'); };
+
+  $('email').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnSend').click(); });
+  $('code').addEventListener('keydown', e => { if (e.key === 'Enter') $('btnVerify').click(); });
+
+  // Tự đăng nhập lại nếu còn phiên
+  (async () => {
+    token = store.get();
+    if (!token) return;
+    try { render(await call('getStatus', token)); } catch (e) { logoutLocal(); }
+  })();
+</script>
+</body>
+</html>
